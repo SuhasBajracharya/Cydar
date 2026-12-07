@@ -46,6 +46,24 @@ def _unexpected_body_hint(body):
     return f"The endpoint returned plain text, not an API response: {snippet!r}"
 
 
+def _connection_error_hint(base_url, exc):
+    """Diagnose connection failures for local gateways."""
+    msg = str(exc).lower()
+    if "localhost" in base_url or "127.0.0.1" in base_url:
+        if "omniroute" in base_url or "20128" in base_url:
+            return (
+                f"Could not connect to local OmniRoute gateway at {base_url}. "
+                "Is it running? Start it with: `npm i -g omniroute && omniroute`"
+            )
+        if "11434" in base_url:
+            return (
+                f"Could not connect to local Ollama at {base_url}. "
+                "Is `ollama serve` running?"
+            )
+        return f"Could not connect to local gateway at {base_url}. Is the service running?"
+    return f"Connection failed: {exc}"
+
+
 def _delta_text(delta):
     """Extract display text from a stream delta.
 
@@ -74,6 +92,12 @@ def _message_text(message):
     return text if isinstance(text, str) else str(text)
 
 
+# OpenAI SDK defaults have no connection timeout — that can hang forever on
+# unreachable local gateways (e.g. OmniRoute on localhost:20128 when not running).
+# Set a reasonable timeout so RETRYABLE kicks in fast.
+DEFAULT_TIMEOUT_SECONDS = 15.0
+
+
 def get_client(provider_id=None):
     """Build the OpenAI SDK client for one registry provider.
 
@@ -81,11 +105,16 @@ def get_client(provider_id=None):
     snapshot exactly what was requested onto each AgentRun.
     """
     base_url, api_key, model_id, headers = resolve(provider_id)
-    client = OpenAI(base_url=base_url, api_key=api_key, default_headers=headers or None)
+    client = OpenAI(
+        base_url=base_url,
+        api_key=api_key,
+        default_headers=headers or None,
+        timeout=DEFAULT_TIMEOUT_SECONDS,
+    )
     return client, model_id
 
 
-def _with_retry(call):
+def _with_retry(call, base_url=""):
     """Run `call()` (zero-arg callable), retrying transient errors."""
     last_error = None
     for attempt in range(1, MAX_ATTEMPTS + 1):
@@ -100,7 +129,8 @@ def _with_retry(call):
             time.sleep(delay)
         except Exception as exc:  # auth errors, bad request, etc: fail fast
             raise AgentAPIError(f"LLM request failed: {exc}") from exc
-    raise AgentAPIError(f"LLM request failed after {MAX_ATTEMPTS} attempts: {last_error}")
+    hint = _connection_error_hint(base_url, last_error)
+    raise AgentAPIError(f"LLM request failed after {MAX_ATTEMPTS} attempts: {hint}")
 
 
 def build_user_prompt(domain, scope_rules, in_scope="", out_of_scope="", automation_level=""):
@@ -141,7 +171,8 @@ def chat_complete(messages, provider=None, model=None):
             )
         return text
 
-    return _with_retry(call)
+    base_url, _, _, _ = resolve(provider)
+    return _with_retry(call, base_url)
 
 
 def generate_plan(user_prompt, system_prompt=None, model=None, provider=None):
@@ -180,7 +211,8 @@ def stream_plan(user_prompt, system_prompt=None, model=None, provider=None):
             stream=True,
         )
 
-    stream = _with_retry(call)
+    base_url, _, _, _ = resolve(provider)
+    stream = _with_retry(call, base_url)
     if isinstance(stream, str):
         raise AgentAPIError(f"LLM request failed: {_unexpected_body_hint(stream)}")
     yielded_any = False

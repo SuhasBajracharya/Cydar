@@ -22,6 +22,57 @@ class ProviderConfigTests(TestCase):
         self.assertIn("deepseek", ids)
         self.assertIn("openrouter", ids)
         self.assertIn("ollama", ids)
+        self.assertIn("omniroute", ids)
+
+    def test_omniroute_defaults_are_keyless_local(self):
+        status = next(p for p in provider_status() if p["id"] == "omniroute")
+        self.assertTrue(status["configured"])
+        self.assertFalse(status["requires_key"])
+        self.assertEqual(status["source"], "local")
+        self.assertEqual(status["base_url"], "http://localhost:20128/v1")
+        self.assertEqual(status["default_model"], "auto")
+        self.assertFalse(status["has_key"])
+        self.assertEqual(
+            [m["id"] for m in status["endpoint_modes"]], ["local", "hosted"]
+        )
+
+        base_url, api_key, model_id, headers = resolve("omniroute")
+        self.assertEqual(base_url, "http://localhost:20128/v1")
+        self.assertEqual(api_key, "omniroute")
+        self.assertEqual(model_id, "auto")
+        self.assertEqual(headers, {})
+
+        # Explicit route aliases pass through unchanged.
+        _, _, model_id, _ = resolve("omniroute", "auto/fast")
+        self.assertEqual(model_id, "auto/fast")
+
+    def test_omniroute_cloud_override_from_database(self):
+        ProviderConfig.objects.create(
+            provider_id="omniroute",
+            api_key="cloud-secret",
+            base_url="https://cloud.example.com/v1",
+        )
+        base_url, api_key, model_id, _ = resolve("omniroute", "auto/coding")
+        self.assertEqual(base_url, "https://cloud.example.com/v1")
+        self.assertEqual(api_key, "cloud-secret")
+        self.assertEqual(model_id, "auto/coding")
+
+        status = next(p for p in provider_status() if p["id"] == "omniroute")
+        self.assertTrue(status["has_key"])
+        self.assertEqual(status["source"], "database")
+
+    def test_blank_key_on_save_keeps_existing_key(self):
+        ProviderConfig.objects.create(provider_id="openrouter", api_key="saved-key")
+        url = reverse("provider-config", kwargs={"provider_id": "openrouter"})
+        resp = self.client.put(
+            url,
+            data=json.dumps({"api_key": "", "base_url": "https://new.openrouter.ai/v1"}),
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 200)
+        config = ProviderConfig.objects.get(provider_id="openrouter")
+        self.assertEqual(config.api_key, "saved-key")
+        self.assertEqual(config.base_url, "https://new.openrouter.ai/v1")
 
     def test_provider_config_save_and_resolve(self):
         url = reverse("provider-config", kwargs={"provider_id": "openrouter"})

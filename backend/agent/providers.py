@@ -129,6 +129,47 @@ PROVIDERS = {
         "models": ["qwen3:8b"],
         "help": "Needs `ollama serve` running locally plus `ollama pull <model>`.",
     },
+    "omniroute": {
+        "name": "OmniRoute",
+        "key_env": "OMNIROUTE_API_KEY",  # optional; local gateway is keyless
+        "requires_key": False,
+        "url_env": "OMNIROUTE_BASE_URL",
+        "default_url": "http://localhost:20128/v1",
+        "default_model": "auto",
+        "default_model_env": "OMNIROUTE_MODEL",
+        # Named auto routes are stable aliases; any catalog model id works via "Custom…".
+        "models": [
+            "auto",
+            "auto/coding",
+            "auto/fast",
+            "auto/cheap",
+            "auto/smart",
+            "auto/offline",
+        ],
+        "keyless_key": "omniroute",  # SDK needs a non-empty key; local gateway ignores it
+        # Drives the endpoint picker in the Add/Save UI. Local needs no key;
+        # hosted (Cloud or self-hosted behind HTTPS) does.
+        "endpoint_modes": [
+            {
+                "id": "local",
+                "label": "Local gateway (keyless)",
+                "default_url": "http://localhost:20128/v1",
+                "requires_key": False,
+            },
+            {
+                "id": "hosted",
+                "label": "Hosted / Cloud (API key)",
+                "default_url": "",
+                "requires_key": True,
+                "placeholder": "https://your-omniroute-host/v1",
+            },
+        ],
+        "help": (
+            "Local gateway (`npm i -g omniroute` then `omniroute`) runs keyless "
+            "on http://localhost:20128/v1. For OmniRoute Cloud, set its URL and "
+            "API key on the Providers page."
+        ),
+    },
 }
 
 DEFAULT_PROVIDER = "deepseek"
@@ -197,6 +238,8 @@ def provider_status():
                 "default_model": spec.get("default_model", ""),
                 "models": list(spec.get("models", [])),
                 "help": spec.get("help", ""),
+                "has_key": bool(_key),  # write-only flag for the UI; never the key
+                "endpoint_modes": list(spec.get("endpoint_modes", [])),
                 "source": source,  # "database" | "environment" | "local" | null
                 "default_url": spec.get("default_url", ""),
                 "base_url": _get_effective_url(spec, pid),
@@ -218,9 +261,9 @@ def resolve(provider_id, model=None):
             raise ProviderError(
                 f"Provider {spec['name']} has no key: add it on the Providers page."
             )
-        # Keyless local endpoint (Ollama): the OpenAI SDK still wants a
-        # non-empty key, and Ollama's /v1 ignores its value.
-        api_key = "ollama"
+        # Keyless local endpoints (Ollama, OmniRoute): the OpenAI SDK still
+        # wants a non-empty key, and these gateways ignore its value.
+        api_key = spec.get("keyless_key", "ollama")
     model_id = (model or "").strip()
     if not model_id and spec.get("default_model_env"):
         model_id = os.environ.get(spec["default_model_env"], "").strip()

@@ -172,6 +172,9 @@ def _execute_tool(session, run, loop, thought, name, args, preview):
     handling); all other ReconErrors are recorded inline as failed tool
     results (and DNS deaths are memorized so the host is never retried).
     """
+    if session["stop"].is_set():
+        _finish(session, run, AgentRun.STATUS_STOPPED, "Stopped by operator.")
+        raise RuntimeError("stopped")
     try:
         command, output = loop.run_tool(name, args)
     except (AuthExpired, AuthNeeded):
@@ -184,6 +187,9 @@ def _execute_tool(session, run, loop, thought, name, args, preview):
         loop.tool_result_note(name, f"TOOL REFUSED/FAILED: {exc}")
         _emit(session, {"type": "tool_result", "tool": name, "ok": False,
                         "error": str(exc)})
+        return None
+    if session["stop"].is_set():
+        _finish(session, run, AgentRun.STATUS_STOPPED, "Stopped by operator.")
         return None
     output = redact(output, _secret(session))
     stored = output if len(output) <= ACTION_OUTPUT_CHARS else (
@@ -461,6 +467,9 @@ def _drive(session):
                     _emit(session, {"type": "error", "detail": f"LLM error: {exc}"})
                     # Don't return — let the loop continue and maybe save interrupted report
                 else:
+                    if session["stop"].is_set():
+                        _finish(session, run, AgentRun.STATUS_STOPPED, "Stopped by operator.")
+                        return
                     session["llm_errors"] = 0
                     kind, thought, payload = parse_reply(raw)
                     if kind == "report" and _finalize_report(session, run, loop, thought, payload):
@@ -489,6 +498,9 @@ def _drive(session):
                 loop.note(f"LLM error (attempt {session['llm_errors']}/3): {exc}. Please try again.")
                 _emit(session, {"type": "error", "detail": f"LLM error: {exc}"})
                 continue
+            if session["stop"].is_set():
+                _finish(session, run, AgentRun.STATUS_STOPPED, "Stopped by operator.")
+                return
             session["llm_errors"] = 0  # reset on success
             kind, thought, payload = parse_reply(raw)
 
@@ -678,6 +690,10 @@ def _drive(session):
     except ProviderError as exc:  # shouldn't happen (validated at start)
         _finish(session, run, AgentRun.STATUS_ERROR, str(exc))
         _emit(session, {"type": "error", "detail": str(exc)})
+    except RuntimeError as exc:  # stop flag raised from _execute_tool
+        if "stopped" in str(exc).lower():
+            return  # already finished by _execute_tool
+        raise
     except Exception as exc:  # never let the thread die silently
         _finish(session, run, AgentRun.STATUS_ERROR, f"Runtime failure: {exc}")
         _emit(session, {"type": "error", "detail": f"Runtime failure: {exc}"})

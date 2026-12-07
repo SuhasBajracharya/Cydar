@@ -231,8 +231,13 @@ def provider_config_detail(request, provider_id):
     data = _body(request)
     api_key = (data.get("api_key") or "").strip()
     base_url = (data.get("base_url") or "").strip()
-    if not api_key and PROVIDERS[provider_id].get("requires_key", True):
-        return JsonResponse({"detail": "api_key is required for this provider."}, status=400)
+    existing = ProviderConfig.objects.filter(provider_id=provider_id).first()
+    if not api_key:
+        # Blank means "keep the saved key" (the UI says so). Only reject when
+        # the provider requires a key and there isn't one stored yet.
+        if PROVIDERS[provider_id].get("requires_key", True) and not (existing and existing.api_key):
+            return JsonResponse({"detail": "api_key is required for this provider."}, status=400)
+        api_key = (existing.api_key if existing else "") or ""
 
     obj, _created = ProviderConfig.objects.update_or_create(
         provider_id=provider_id,

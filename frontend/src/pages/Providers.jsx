@@ -15,12 +15,15 @@ import {
 import { Modal, Pagination } from '../components/ui.jsx'
 import { btn, btnSecondary, card, input, labelCls, miniBtn } from '../lib/styles.js'
 
+const isLocalUrl = (url = '') => /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(url)
+
 export default function Providers({ setError }) {
   const [allProviders, setAllProviders] = useState([])
   const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState('')
   const [showAddModal, setShowAddModal] = useState(false)
   const [selectedAddId, setSelectedAddId] = useState('')
+  const [endpointModes, setEndpointModes] = useState({}) // { [pid]: 'local' | 'hosted' }
   const [page, setPage] = useState(1)
   const PAGE_SIZE = 5
 
@@ -46,6 +49,16 @@ export default function Providers({ setError }) {
         }
       }
       setInputs((prev) => ({ ...initInputs, ...prev }))
+
+      const initModes = {}
+      for (const p of data) {
+        const modes = p.endpoint_modes || []
+        if (modes.length) {
+          const local = modes.find((m) => m.id === 'local')
+          initModes[p.id] = isLocalUrl(p.base_url || local?.default_url || '') ? 'local' : 'hosted'
+        }
+      }
+      setEndpointModes((prev) => ({ ...initModes, ...prev }))
     } catch (err) {
       setError(err.message)
     } finally {
@@ -67,13 +80,55 @@ export default function Providers({ setError }) {
     }))
   }
 
+  function specFor(pid) {
+    return allProviders.find((p) => p.id === pid)
+  }
+
+  function modeFor(pid) {
+    const modes = specFor(pid)?.endpoint_modes || []
+    if (!modes.length) return ''
+    return endpointModes[pid] || modes[0].id
+  }
+
+  function modeSpecFor(pid) {
+    return specFor(pid)?.endpoint_modes?.find((m) => m.id === modeFor(pid))
+  }
+
+  function keyRequired(pid) {
+    const mode = modeSpecFor(pid)
+    return mode ? mode.requires_key !== false : specFor(pid)?.requires_key !== false
+  }
+
+  function switchMode(pid, modeId, spec) {
+    setEndpointModes((prev) => ({ ...prev, [pid]: modeId }))
+    const mode = spec.endpoint_modes.find((m) => m.id === modeId)
+    setInputs((prev) => ({
+      ...prev,
+      [pid]: {
+        ...prev[pid],
+        base_url: mode?.default_url || '',
+        api_key: '',
+      },
+    }))
+  }
+
+  function validateConfig(pid, isAdd) {
+    const spec = specFor(pid)
+    const current = inputs[pid] || {}
+    if (keyRequired(pid) && !current.api_key && !spec?.has_key) {
+      setError(`Please enter an API key ${isAdd ? 'to add' : 'for'} ${spec?.name || pid}`)
+      return false
+    }
+    if (modeFor(pid) === 'hosted' && !(current.base_url || '').trim()) {
+      setError(`Please enter the hosted endpoint URL for ${spec?.name || pid}`)
+      return false
+    }
+    return true
+  }
+
   async function handleSave(pid) {
     const pInput = inputs[pid] || {}
-    const pSpec = allProviders.find((p) => p.id === pid)
-    if (!pInput.api_key && pSpec?.requires_key !== false && !pSpec?.configured) {
-      setError(`Please enter an API key for ${pSpec?.name || pid}`)
-      return
-    }
+    if (!validateConfig(pid, false)) return
 
     try {
       setSaving((prev) => ({ ...prev, [pid]: true }))
@@ -115,17 +170,17 @@ export default function Providers({ setError }) {
 
   async function handleAddProvider(pid) {
     const pInput = inputs[pid] || {}
-    const pSpec = allProviders.find((p) => p.id === pid)
-    if (!pInput.api_key && pSpec?.requires_key !== false) {
-      setError(`Please enter an API key to add ${pSpec?.name || pid}`)
-      return
-    }
+    if (!validateConfig(pid, true)) return
     try {
       setSaving((prev) => ({ ...prev, [pid]: true }))
       await saveProviderConfig(pid, {
         api_key: pInput.api_key || '',
         base_url: pInput.base_url || '',
       })
+      setInputs((prev) => ({
+        ...prev,
+        [pid]: { ...prev[pid], api_key: '' },
+      }))
       setShowAddModal(false)
       setSelectedAddId('')
       await load()
@@ -190,8 +245,12 @@ export default function Providers({ setError }) {
 
   // ONLY show configured providers in the main list!
   const configuredProviders = allProviders.filter((p) => p.configured)
-  // Providers that can still be added via modal
-  const unconfiguredProviders = allProviders.filter((p) => !p.configured)
+  // Providers that can still be added via modal. Keyless gateways with an
+  // endpoint picker (OmniRoute) are addable too, even though the picker
+  // already lists them as configured with their local default.
+  const addableProviders = allProviders.filter(
+    (p) => !p.configured || (p.endpoint_modes || []).length > 0,
+  )
 
   // Search filter applied over configured providers
   const filtered = configuredProviders.filter((p) => {
@@ -247,7 +306,7 @@ export default function Providers({ setError }) {
           <button
             type="button"
             onClick={() => {
-              setSelectedAddId(unconfiguredProviders[0]?.id || '')
+              setSelectedAddId(addableProviders[0]?.id || '')
               setShowAddModal(true)
             }}
             className={btn}
@@ -281,14 +340,14 @@ export default function Providers({ setError }) {
           </p>
           <p className="mt-1 text-xs text-[#8E8A86]">
             {configuredProviders.length === 0
-              ? 'Click "+ Add" in the top bar to configure an API key for DeepSeek, OpenRouter, NVIDIA NIM, or another provider.'
+              ? 'Click "+ Add" in the top bar to configure DeepSeek, OpenRouter, NVIDIA NIM, OmniRoute (local or hosted), or another provider.'
               : 'Try clearing your search query.'}
           </p>
           {configuredProviders.length === 0 && (
             <button
               type="button"
               onClick={() => {
-                setSelectedAddId(unconfiguredProviders[0]?.id || '')
+                setSelectedAddId(addableProviders[0]?.id || '')
                 setShowAddModal(true)
               }}
               className={`${btn} mt-4`}
@@ -306,6 +365,9 @@ export default function Providers({ setError }) {
             const isFetching = fetching[p.id]
             const testRes = testResults[p.id]
             const fetched = remoteModels[p.id]
+            const mode = modeFor(p.id)
+            const modeSpec = modeSpecFor(p.id)
+            const hosted = p.endpoint_modes?.length ? mode === 'hosted' : p.requires_key !== false
 
             return (
               /* Single full-width card layout per line matching wireframe */
@@ -314,15 +376,12 @@ export default function Providers({ setError }) {
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#F0EAE1] pb-3">
                   <div className="flex items-center gap-3">
                     <h2 className="text-lg font-bold text-[#1C1A18]">{p.name}</h2>
-                    {p.requires_key === false ? (
-                      <span className="inline-flex items-center gap-1 rounded-full bg-[#E9EFE7] px-2.5 py-0.5 text-xs font-semibold text-[#3F5A3C]">
-                        <span className="h-1.5 w-1.5 rounded-full bg-[#3F5A3C]" /> Local
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1 rounded-full bg-[#E9EFE7] px-2.5 py-0.5 text-xs font-semibold text-[#3F5A3C]">
-                        <span className="h-1.5 w-1.5 rounded-full bg-[#3F5A3C]" /> Configured
-                      </span>
-                    )}
+                    <span className="inline-flex items-center gap-1 rounded-full bg-[#E9EFE7] px-2.5 py-0.5 text-xs font-semibold text-[#3F5A3C]">
+                      <span className="h-1.5 w-1.5 rounded-full bg-[#3F5A3C]" />
+                      {p.endpoint_modes?.length
+                        ? (hosted ? 'Hosted' : 'Local')
+                        : (p.requires_key === false ? 'Local' : 'Configured')}
+                    </span>
                   </div>
 
                   {/* Actions: Remove and Save matching wireframe */}
@@ -346,10 +405,28 @@ export default function Providers({ setError }) {
                   </div>
                 </div>
 
+                {/* Endpoint mode for gateways that offer both local and hosted */}
+                {p.endpoint_modes?.length > 0 && (
+                  <div>
+                    <span className={labelCls}>Endpoint</span>
+                    <select
+                      className={`${input} mt-1`}
+                      value={mode}
+                      onChange={(e) => switchMode(p.id, e.target.value, p)}
+                    >
+                      {p.endpoint_modes.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
                 {/* Form fields in single card layout */}
                 <div className="grid gap-4 sm:grid-cols-2">
-                  {/* API Key */}
-                  {p.requires_key !== false && (
+                  {/* API Key — only for hosted endpoints / key-required providers */}
+                  {hosted && (
                     <div>
                       <label className="block">
                         <span className={labelCls}>API Key</span>
@@ -361,6 +438,11 @@ export default function Providers({ setError }) {
                           onChange={(e) => handleInputChange(p.id, 'api_key', e.target.value)}
                         />
                       </label>
+                      {p.has_key && (
+                        <span className="mt-1 block text-[11px] text-[#777]">
+                          Key saved — leave blank to keep it.
+                        </span>
+                      )}
                     </div>
                   )}
 
@@ -371,7 +453,7 @@ export default function Providers({ setError }) {
                       <input
                         type="text"
                         className={`${input} mt-1 font-mono text-xs`}
-                        placeholder={p.default_url}
+                        placeholder={modeSpec?.placeholder || p.default_url}
                         value={currentInput.base_url}
                         onChange={(e) => handleInputChange(p.id, 'base_url', e.target.value)}
                       />
@@ -483,10 +565,10 @@ export default function Providers({ setError }) {
         <Modal title="Add API Provider" onClose={() => setShowAddModal(false)}>
           <div className="space-y-4">
             <p className="text-xs text-[#777]">
-              Select a provider from the registry and supply its API key.
+              Select a provider and endpoint. Hosted endpoints need an API key; local gateways do not.
             </p>
 
-            {unconfiguredProviders.length === 0 ? (
+            {addableProviders.length === 0 ? (
               <p className="py-4 text-center text-xs text-[#9C9A9A]">
                 All supported providers are already configured!
               </p>
@@ -500,7 +582,7 @@ export default function Providers({ setError }) {
                       value={selectedAddId}
                       onChange={(e) => setSelectedAddId(e.target.value)}
                     >
-                      {unconfiguredProviders.map((p) => (
+                      {addableProviders.map((p) => (
                         <option key={p.id} value={p.id}>
                           {p.name}
                         </option>
@@ -510,12 +592,30 @@ export default function Providers({ setError }) {
                 </div>
 
                 {selectedAddId && (() => {
-                  const pSpec = unconfiguredProviders.find((p) => p.id === selectedAddId)
+                  const pSpec = addableProviders.find((p) => p.id === selectedAddId)
                   const currentInput = inputs[selectedAddId] || { api_key: '', base_url: '' }
+                  const addMode = modeSpecFor(selectedAddId)
 
                   return (
                     <>
-                      {pSpec?.requires_key !== false && (
+                      {pSpec?.endpoint_modes?.length > 0 && (
+                        <div>
+                          <span className={labelCls}>Endpoint</span>
+                          <select
+                            className={`${input} mt-1`}
+                            value={modeFor(selectedAddId)}
+                            onChange={(e) => switchMode(selectedAddId, e.target.value, pSpec)}
+                          >
+                            {pSpec.endpoint_modes.map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+
+                      {keyRequired(selectedAddId) && (
                         <div>
                           <label className="block">
                             <span className={labelCls}>API Key</span>
@@ -532,11 +632,13 @@ export default function Providers({ setError }) {
 
                       <div>
                         <label className="block">
-                          <span className={labelCls}>Base URL (Optional override)</span>
+                          <span className={labelCls}>
+                            {modeFor(selectedAddId) === 'hosted' ? 'Hosted endpoint URL' : 'Base URL (Optional override)'}
+                          </span>
                           <input
                             type="text"
                             className={`${input} mt-1 font-mono text-xs`}
-                            placeholder={pSpec?.default_url}
+                            placeholder={addMode?.placeholder || pSpec?.default_url}
                             value={currentInput.base_url}
                             onChange={(e) => handleInputChange(selectedAddId, 'base_url', e.target.value)}
                           />
